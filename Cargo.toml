@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/IlleNilsson/xmip-core-transport-aws-kinesis"
-description = "Amazon Kinesis Data Streams transport: Signature Version 4 over the JSON API — put a Stream as one record, read a shard on from where it last stopped — a stream and its shard are a Location. A xmip-core-transport technology."
+description = "Amazon Kinesis Data Streams transport: the JSON API signed by Signature Version 4, its mechanism's module's — put a Stream as one record, read a shard on from where it last stopped — a stream and its shard are a Location. A xmip-core-transport technology."
 publish.workspace = true
 
 [lib]
@@ -25,10 +25,13 @@ http = { workspace = true, optional = true }
 # HTTP/1.1 on the wire (`net::http`) and the URL an endpoint is
 # (`net::Endpoint`): the one codec every technology riding on HTTP calls.
 net = { workspace = true, optional = true }
-# Signature Version 4 and the JSON 1.1 protocol. The signer came from the
-# aws-sqs technology until 2026-09-14 and JSON 1.1 was this crate's own;
-# what AWS speaks is the AWS crate's (ADR-0044, the owner's ruling of
-# 2026-09-22). Its declaration alone where this crate is
+# What Signature Version 4 asks of a request and its scope
+# (`aws::signing`), and the JSON 1.1 protocol, the signature itself the
+# mechanism's module's, reached through the presenting and admitting
+# traits (ADR-0068). The signer came from the aws-sqs technology until
+# 2026-09-14 and from the AWS crate until 2026-12-04, and JSON 1.1 was
+# this crate's own; what AWS speaks is the AWS crate's (ADR-0044, the
+# owner's ruling of 2026-09-22). Its declaration alone where this crate is
 # (`access_key::ACCESS_KEY_ID`).
 aws = { workspace = true, default-features = false }
 # The API answers in JSON, and serde reads it.
@@ -37,9 +40,12 @@ serde_json = { version = "1", optional = true }
 codec = { workspace = true, optional = true }
 
 [dev-dependencies]
-# A Location's secret held in memory for the tests, from the capability's
-# test support and never a production build (ADR-0044).
+# A Location's secret held in memory for the tests, presented by the
+# capability's stand-in, and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
+# The stand-in's far end, which admits what it presents
+# (`http::fixture::admitting`).
+http = { workspace = true, features = ["test-support"] }
 
 [features]
 # The code and its declaration: the transport guide's "The declaration",

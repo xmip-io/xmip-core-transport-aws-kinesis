@@ -23,11 +23,17 @@
 //! ```
 //!
 //! The endpoint, HTTP itself and the judgment of an answer come from the
-//! http technology; Signature Version 4 and the JSON 1.1 protocol from the
-//! AWS crate, where [`KINESIS`] names this service to it (ADR-0044). Until
-//! 2026-09-14 the signer came from the aws-sqs technology, a sideways
-//! import the record forbids, and JSON 1.1 was this crate's own until the
-//! owner's ruling of 2026-09-22 put what AWS speaks in the AWS crate.
+//! http technology; what Signature Version 4 asks of a request and the
+//! JSON 1.1 protocol from the AWS crate, where [`KINESIS`] names this
+//! service to it (ADR-0044). Each request is signed by the presenter of the
+//! identity the Location is handed — xmip-core-authenticate-aws-sigv4's,
+//! handed in by the build — and a far end admits through the admission it
+//! is handed (`http::signed`; ADR-0068, amendment 2026-12-04): nothing here
+//! computes a signature. Until 2026-09-14 the signer came from the aws-sqs
+//! technology, a sideways import the record forbids, and JSON 1.1 was this
+//! crate's own until the owner's ruling of 2026-09-22 put what AWS speaks
+//! in the AWS crate. Until 2026-12-04 the signer was `aws::sigv4`, both
+//! sides.
 //!
 //! A record is bytes, base64 on the wire, one mebibyte at most:
 //! [`ceiling`]. A shard is read, never consumed — Kinesis keeps records for
@@ -61,6 +67,8 @@ pub mod session;
 #[cfg(feature = "default")]
 use std::net::TcpListener;
 #[cfg(feature = "default")]
+use std::sync::Arc;
+#[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
@@ -75,6 +83,8 @@ use net::{Endpoint, ceiling};
 use reading::Reading;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
+#[cfg(feature = "default")]
+use transport::admit::Admit;
 #[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
@@ -118,17 +128,19 @@ pub struct KinesisTransport {
     stream: String,
     shard: String,
     access_key: String,
-    secret_key: String,
     partition_key: String,
     reading: Reading,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared by every client this
     /// makes.
     connections: Connections,
-    /// The secret a Location names, the secret access key its requests are
-    /// signed with, read at each request (ADR-0019, amendment 2026-10-29;
-    /// ADR-0015, amendment 2026-11-25); `secret_key` where it names none.
-    secret: Option<transport::Secured>,
+    /// The identity each request is signed by, the secret a Location names
+    /// read at each request (ADR-0019, amendment 2026-10-29; ADR-0015,
+    /// amendment 2026-11-25); unsigned where none is handed.
+    presenting: Option<transport::Presenting>,
+    /// What the far end this transport stands admits each request
+    /// through; none takes every request.
+    admit: Option<Arc<dyn Admit>>,
 }
 
 #[cfg(feature = "default")]
@@ -144,20 +156,28 @@ impl KinesisTransport {
             stream: stream.to_string(),
             shard: SHARD.to_string(),
             access_key: String::new(),
-            secret_key: String::new(),
             partition_key: "xmip".to_string(),
             reading: Reading::default(),
             timeout: None,
             connections: Connections::new(),
-            secret: None,
+            presenting: None,
+            admit: None,
         }
     }
 
-    /// Sign as this access key.
+    /// Sign as this access key ID.
     #[must_use]
-    pub fn with_credentials(mut self, access_key: &str, secret_key: &str) -> Self {
+    pub fn with_access_key(mut self, access_key: &str) -> Self {
         self.access_key = access_key.to_string();
-        self.secret_key = secret_key.to_string();
+        self
+    }
+
+    /// The far end this transport stands ([`KinesisTransport::session`])
+    /// admits each request through `admit`; one handed none takes every
+    /// request, as an open stream does.
+    #[must_use]
+    pub fn admitting(mut self, admit: Arc<dyn Admit>) -> Self {
+        self.admit = Some(admit);
         self
     }
 
@@ -175,17 +195,15 @@ impl KinesisTransport {
         self
     }
 
-    /// The client this transport speaks through, signing with the secret
-    /// the Location names as it is set now.
+    /// The client this transport speaks through, signing by the identity
+    /// it is handed, its secret read as each request is signed.
     ///
     /// # Errors
-    /// Where the endpoint is not an HTTP URL, or the Location's secret is
-    /// not set, cannot be read or is no password
-    /// (`transport::secured::presented`).
+    /// Where the endpoint is not an HTTP URL. A request's signing fails as
+    /// it is made, in words (`http::signed::Signer::sign`).
     pub fn client(&self) -> Result<Client> {
-        let secret_key =
-            transport::secured::presented(self.secret.as_ref(), &self.secret_key, "aws-kinesis")?;
-        let client = Client::new(&self.endpoint, &self.region, &self.access_key, &secret_key)?;
+        let presenting = self.presenting.clone();
+        let client = Client::new(&self.endpoint, &self.region, &self.access_key, presenting)?;
         let client = client.sharing(self.connections.clone());
         Ok(match self.timeout {
             Some(timeout) => client.timing_out_after(timeout),
@@ -193,12 +211,13 @@ impl KinesisTransport {
         })
     }
 
-    /// A far end that holds this transport's credentials and its stream,
-    /// for a test or the System Tests to run on loopback.
+    /// A far end that holds this transport's stream and admits each request
+    /// through what this transport is handed
+    /// ([`KinesisTransport::admitting`]), for a test or the System Tests to
+    /// run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.region, &self.access_key, &self.secret_key)
-            .with_stream(&self.stream);
+        let session = Session::new(&self.region, self.admit.clone()).with_stream(&self.stream);
         match self.timeout {
             Some(timeout) => session.timing_out_after(timeout),
             None => session,
@@ -304,22 +323,25 @@ impl Transport for KinesisTransport {
 #[cfg(feature = "default")]
 impl KinesisTransport {
     /// Both ends on this machine: the session stands in for Kinesis on an
-    /// ephemeral local port, one stream and one credential, the loopback
-    /// timeout on both sides.
+    /// ephemeral local port, one stream and one access key ID the near end
+    /// signs as, the loopback timeout on both sides. The far end takes
+    /// every request until it is handed what admits one
+    /// ([`KinesisTransport::admitting`]).
     #[must_use]
     pub fn loopback() -> Self {
         Self::new("http://127.0.0.1:0", "eu-north-1", "orders")
-            .with_credentials("AKID", "secret")
+            .with_access_key("AKID")
             .keyed_by("loopback")
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
 
-    /// A fresh near end aimed at the session at `address`, with this
-    /// transport's credentials, stream and partition key.
+    /// A fresh near end aimed at the session at `address`, signing as this
+    /// transport does, with its stream and partition key.
     fn aimed_at(&self, address: &str) -> Self {
-        let near = Self::new(format!("http://{address}"), &self.region, &self.stream)
-            .with_credentials(&self.access_key, &self.secret_key)
+        let mut near = Self::new(format!("http://{address}"), &self.region, &self.stream)
+            .with_access_key(&self.access_key)
             .keyed_by(&self.partition_key);
+        near.presenting.clone_from(&self.presenting);
         match self.timeout {
             Some(timeout) => near.timing_out_after(timeout),
             None => near,
@@ -362,14 +384,24 @@ mod tests {
     use super::*;
     use std::assert_matches;
     use std::thread::JoinHandle;
+    use transport::secured::Kept;
     use transport::{Configured, Taken};
     use xcore::settings::Applies;
 
+    /// Both ends of one stream, the near end presenting `secret` by the
+    /// capability's stand-in and the far end admitting what it presents
+    /// (ADR-0068).
     fn node(endpoint: &str, secret: &str) -> KinesisTransport {
+        let kept = Arc::new(Kept::default());
+        kept.set("partner-x.kinesis", xcore::SecretKind::Password, secret);
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", secret);
         KinesisTransport::new(endpoint, "eu-north-1", "orders")
-            .with_credentials("AKID", secret)
+            .with_access_key("AKID")
+            .admitting(gate)
             .keyed_by("probe")
             .timing_out_after(Duration::from_secs(2))
+            .presenting(kept.presenting_in("partner-x.kinesis", aws::signing::OWN))
+            .expect("presents its secret")
     }
 
     #[test]
@@ -659,8 +691,6 @@ mod tests {
     /// 2026-11-25).
     #[test]
     fn a_location_signs_with_the_secret_it_names_as_its_access_key_id() {
-        use std::sync::Arc;
-        use transport::secured::Kept;
         use xcore::settings::Given;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
@@ -675,7 +705,7 @@ mod tests {
         let near = KinesisTransport::open(&endpoint, Applies::Send, &given)
             .expect("built")
             .timing_out_after(Duration::from_secs(2))
-            .secured_by(kept.secured("partner-x.kinesis"))
+            .presenting(kept.presenting_in("partner-x.kinesis", KinesisTransport::OWN))
             .expect("presents its secret");
         let unset = near.send("", b"UNA").expect_err("not set");
         assert!(
@@ -684,14 +714,15 @@ mod tests {
         );
 
         kept.set("partner-x.kinesis", xcore::SecretKind::Password, &drawn);
-        let far = Session::new("eu-north-1", "AKIDPROBE", &drawn).with_stream("orders");
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
+        let far = Session::new("eu-north-1", Some(gate)).with_stream("orders");
         let far_end = serve(far.timing_out_after(Duration::from_secs(2)), listener, 1);
         near.send("", b"UNA").expect("signed with the secret");
         let (_, events) = far_end.join().expect("thread");
         assert_matches!(&events[0], Event::Put(taken) if taken.bytes == b"UNA");
 
         let unnamed = KinesisTransport::open(&endpoint, Applies::Send, &given[..2]).expect("built");
-        let Err(refused) = unnamed.secured_by(kept.secured("partner-x.kinesis")) else {
+        let Err(refused) = unnamed.presenting(kept.presenting("partner-x.kinesis")) else {
             panic!("no access key ID to sign as");
         };
         assert!(!refused.retryable);

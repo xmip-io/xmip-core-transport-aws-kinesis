@@ -2,28 +2,31 @@
 //! or the System Tests put on loopback.
 //!
 //! Not Kinesis. One session holds the streams it was told of, each one
-//! shard of records in memory, verifies every request against one
-//! credential, and answers the three calls with the shapes Kinesis
-//! answers them — the shard and sequence number, the iterator, the records
-//! with the iterator to continue on, the exception with its type. A
-//! sequence number is one counter across the session; an iterator is the
-//! stream and an index into it, in the clear, because nothing here needs
-//! to hide it.
+//! shard of records in memory, admits every request through the admission
+//! it is handed — the mechanism's inward side, or the capability's
+//! stand-in in a test (ADR-0068) — and answers the three calls with the
+//! shapes Kinesis answers them — the shard and sequence number, the
+//! iterator, the records with the iterator to continue on, the exception
+//! with its type. One handed none takes every request. A sequence number
+//! is one counter across the session; an iterator is the stream and an
+//! index into it, in the clear, because nothing here needs to hide it.
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::Duration;
 
 use codec::base64;
 use serde_json::{Value, json};
 use transport::Taken;
+use transport::admit::Admit;
 use transport::error::Result;
 
 use crate::KINESIS;
 use crate::SHARD;
+use crate::client::SERVICE;
 use crate::configured::origin;
 use aws::json;
-use aws::sigv4::Signer;
 use http::server;
 use net::http::{Request, Response};
 
@@ -50,18 +53,22 @@ pub struct Held {
 }
 
 pub struct Session {
-    signer: Signer,
+    region: String,
+    /// What admits each request; none takes every one.
+    admit: Option<Arc<dyn Admit>>,
     streams: BTreeMap<String, Vec<Held>>,
     next: u64,
     timeout: Option<Duration>,
 }
 
 impl Session {
-    /// Answer requests signed in `region` as `access_key` with `secret_key`.
+    /// Answer requests signed in `region`, each admitted through `admit`
+    /// where one is handed, every one taken where none is.
     #[must_use]
-    pub fn new(region: &str, access_key: &str, secret_key: &str) -> Self {
+    pub fn new(region: &str, admit: Option<Arc<dyn Admit>>) -> Self {
         Self {
-            signer: Signer::new("kinesis", region, access_key, secret_key),
+            region: region.to_string(),
+            admit,
             streams: BTreeMap::new(),
             next: 1,
             timeout: None,
@@ -103,7 +110,11 @@ impl Session {
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        if let Err(failure) = self.signer.verify(request) {
+        let admitted = self
+            .admit
+            .as_ref()
+            .map(|admit| aws::signing::admitted(admit.as_ref(), SERVICE, &self.region, request));
+        if let Some(Err(failure)) = admitted {
             return refused(403, "InvalidSignatureException", &failure.message);
         }
         let document = match json::document(request) {
@@ -246,20 +257,31 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
-    const AT: &str = "20260910T000000Z";
+    /// `request` signed as the stand-in mechanism signs by `secret`
+    /// (`transport::stand_in`; ADR-0068).
+    fn signed_by(request: Request, secret: &str) -> Request {
+        let said = format!("{} {secret}", aws::signing::SCHEME);
+        request
+            .header("Host", "kinesis.local")
+            .header("Authorization", &said)
+    }
 
     fn signed(action: &str, document: &Value) -> Request {
-        Signer::new("kinesis", "r", "AKID", "secret").sign(
-            KINESIS
-                .request(action, document)
-                .header("Host", "kinesis.local"),
-            AT,
-        )
+        signed_by(KINESIS.request(action, document), "secret")
+    }
+
+    #[test]
+    fn a_session_handed_no_admission_takes_every_request() {
+        let mut open = Session::new("r", None).with_stream("orders");
+        let put = json!({ "StreamName": "orders", "PartitionKey": "k", "Data": "YTxi" });
+        let (_, response) = open.answer(&KINESIS.request("PutRecord", &put));
+        assert_eq!(response.status, 200);
     }
 
     #[test]
     fn a_session_answers_in_kinesiss_shapes_and_refuses_a_bad_signature() {
-        let mut session = Session::new("r", "AKID", "secret").with_stream("orders");
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", "secret");
+        let mut session = Session::new("r", Some(gate)).with_stream("orders");
         let put = json!({ "StreamName": "orders", "PartitionKey": "k", "Data": "YTxi" });
         let (event, response) = session.answer(&signed("PutRecord", &put));
         assert_eq!(response.status, 200);
@@ -307,12 +329,7 @@ mod tests {
         assert!(response.text().expect("text").contains("\"orders/1\""));
         let (_, response) = session.answer(&signed("ListStreams", &json!({})));
         assert_eq!(response.status, 400);
-        let other = Signer::new("kinesis", "r", "AKID", "wrong").sign(
-            KINESIS
-                .request("PutRecord", &put)
-                .header("Host", "kinesis.local"),
-            AT,
-        );
+        let other = signed_by(KINESIS.request("PutRecord", &put), "wrong");
         let (event, response) = session.answer(&other);
         assert_eq!(
             event,

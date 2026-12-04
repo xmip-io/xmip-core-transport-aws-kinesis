@@ -13,6 +13,13 @@ impl Configured for KinesisTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
     const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
 
+    /// Signature Version 4 goes in `Authorization`.
+    const FRAMES: &'static [transport::Frame] = aws::signing::FRAMES;
+
+    /// The Location's own secret is a secret access key, signing each
+    /// request by Signature Version 4.
+    const OWN: &'static [transport::Form] = aws::signing::OWN;
+
     /// The stream setting: the address names only the endpoint.
     fn own_target(_address: &str) -> &str {
         transport::destination::OWN
@@ -39,9 +46,9 @@ impl Configured for KinesisTransport {
 
     /// The secret access key the Location's secret holds, signed with at
     /// each request as its `access_key_id`; refused where it names none.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        let secret = aws::access_key::signing_as(&self.access_key, secret)?;
-        self.secret = Some(secret);
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        let presenting = aws::access_key::signing_as(&self.access_key, presenting)?;
+        self.presenting = Some(presenting);
         Ok(self)
     }
 
