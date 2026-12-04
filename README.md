@@ -1,16 +1,16 @@
 # xmip-core-transport-aws-kinesis
 
-Amazon Kinesis Data Streams transport: Signature Version 4 over the JSON API — put a Stream as one record, read a shard on from where it last stopped — a stream and its shard are a Location. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+Amazon Kinesis Data Streams transport: Signature Version 4 over the JSON API — put a Stream as one record, read a shard on from where it last stopped — a stream and its shard are a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 A Send Location puts to the stream its `stream` setting names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that stream, its address naming only the endpoint. A target naming another stream still wins (ADR-0064, amendment 2026-11-10). What a Location is configured with is declared in `declaration.rs` and read through it in `configured.rs`.
 
 Nothing here computes a signature (ADR-0068, amendment 2026-12-04; the owner, 2026-12-04: *Each authentication should be in its module aka repo*):
 
-- **A Location** signs each request by the presenter of the identity it is handed — [xmip-core-authenticate-aws-sigv4](https://github.com/IlleNilsson/xmip-core-authenticate-aws-sigv4)'s, handed in by the build — through `http::signed`, under the `kinesis` scope (`client::SERVICE`). It presents in `Authorization` (`Configured::FRAMES`), its own secret as a secret access key (`Configured::OWN`). A Location handed no identity sends unsigned, as an anonymous client does.
+- **A Location** signs each request by the presenter of the identity it is handed — [xmip-core-authenticate-aws-sigv4](https://github.com/xmip-io/xmip-core-authenticate-aws-sigv4)'s, handed in by the build — through `http::signed`, under the `kinesis` scope (`client::SERVICE`). It presents in `Authorization` (`Configured::FRAMES`), its own secret as a secret access key (`Configured::OWN`). A Location handed no identity sends unsigned, as an anonymous client does.
 - **The far end** (`Session`, `KinesisTransport::admitting`) hands each request to the admission it is handed — the mechanism's inward side behind the gates, built where it is linked — and answers a refusal `403 InvalidSignatureException` in the mechanism's words. One handed none takes every request, as an open stream does.
 - **This crate's tests** sign and admit by the transport capability's stand-in (`http::fixture::admitting`); Signature Version 4 is tested in its module.
 
-Until 2026-12-04 the signer was `aws::sigv4`, both sides. What AWS speaks over HTTP beside it, the JSON 1.1 protocol among it, comes from [xmip-core-transport-aws](https://github.com/IlleNilsson/xmip-core-transport-aws), where every AWS technology shares it (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/IlleNilsson/xmip-core-transport-http).
+Until 2026-12-04 the signer was `aws::sigv4`, both sides. What AWS speaks over HTTP beside it, the JSON 1.1 protocol among it, comes from [xmip-core-transport-aws](https://github.com/xmip-io/xmip-core-transport-aws), where every AWS technology shares it (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
 
 A Location signs as the access key ID its `access_key_id` setting names, with the secret access key its `secret` holds: a `password` secret kept in the Administration Database and never in configuration, read at each request, so one set or replaced reaches the next request without a restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25). A Location naming a secret and no `access_key_id` is refused as the node starts: Signature Version 4 names the access key ID with every signature (`aws::access_key`).
 
@@ -29,4 +29,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

@@ -3,7 +3,7 @@ name = "xmip-core-transport-aws-kinesis"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-aws-kinesis"
+repository = "https://github.com/xmip-io/xmip-core-transport-aws-kinesis"
 description = "Amazon Kinesis Data Streams transport: the JSON API signed by Signature Version 4, its mechanism's module's — put a Stream as one record, read a shard on from where it last stopped — a stream and its shard are a Location. A xmip-core-transport technology."
 publish.workspace = true
 
