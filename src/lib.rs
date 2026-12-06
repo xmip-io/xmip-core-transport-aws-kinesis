@@ -146,7 +146,7 @@ pub struct KinesisTransport {
 #[cfg(feature = "default")]
 impl KinesisTransport {
     /// Speak to the Kinesis endpoint at `endpoint` — `https://kinesis.
-    /// <region>.amazonaws.com` in the cloud, `http://host:port` for a
+    /// <region>.amazonaws.com` at AWS, `http://host:port` for a
     /// stand-in — in `region`, about `stream`, on its first shard.
     #[must_use]
     pub fn new(endpoint: impl Into<String>, region: &str, stream: &str) -> Self {

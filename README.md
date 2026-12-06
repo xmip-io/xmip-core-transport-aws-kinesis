@@ -1,30 +1,44 @@
 # xmip-core-transport-aws-kinesis
 
-Amazon Kinesis Data Streams transport: Signature Version 4 over the JSON API — put a Stream as one record, read a shard on from where it last stopped — a stream and its shard are a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+Amazon Kinesis Data Streams transport, over Kinesis's JSON API signed by Signature Version 4: one record is one Stream, its sequence number kept beside it. A Receive Location reads its shard on from where it last stopped and hands each record on; a Send Location puts a Stream as one record, one mebibyte at most (`ceiling`). A stream and its shard are a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Send Location puts to the stream its `stream` setting names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that stream, its address naming only the endpoint. A target naming another stream still wins (ADR-0064, amendment 2026-11-10). What a Location is configured with is declared in `declaration.rs` and read through it in `configured.rs`.
+What AWS (Amazon Web Services) speaks over HTTP, the JSON 1.1 protocol and what Signature Version 4 asks of a request, comes from [xmip-core-transport-aws](https://github.com/xmip-io/xmip-core-transport-aws), where `KINESIS` names this service to it; the endpoint, HTTP itself and the judgment of an answer from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
 
-Nothing here computes a signature (ADR-0068, amendment 2026-12-04; the owner, 2026-12-04: *Each authentication should be in its module aka repo*):
+## Sending and receiving
 
-- **A Location** signs each request by the presenter of the identity it is handed — [xmip-core-authenticate-aws-sigv4](https://github.com/xmip-io/xmip-core-authenticate-aws-sigv4)'s, handed in by the build — through `http::signed`, under the `kinesis` scope (`client::SERVICE`). It presents in `Authorization` (`Configured::FRAMES`), its own secret as a secret access key (`Configured::OWN`). A Location handed no identity sends unsigned, as an anonymous client does.
-- **The far end** (`Session`, `KinesisTransport::admitting`) hands each request to the admission it is handed — the mechanism's inward side behind the gates, built where it is linked — and answers a refusal `403 InvalidSignatureException` in the mechanism's words. One handed none takes every request, as an open stream does.
-- **This crate's tests** sign and admit by the transport capability's stand-in (`http::fixture::admitting`); Signature Version 4 is tested in its module.
+A Send Location puts to the stream its `stream` setting names, its address naming only the endpoint (`Configured::own_target` is `transport::destination::OWN`, read through `transport::destination::named`); a target naming another stream still wins (ADR-0064, amendment 2026-11-10). A record goes under the `partition_key`, which decides its shard. A put carries no deduplication key, so a send is at least once. Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1).
 
-Until 2026-12-04 the signer was `aws::sigv4`, both sides. What AWS speaks over HTTP beside it, the JSON 1.1 protocol among it, comes from [xmip-core-transport-aws](https://github.com/xmip-io/xmip-core-transport-aws), where every AWS technology shares it (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
+A Receive Location polls: it reads on with the `NextShardIterator` the last read handed back, and asks `GetShardIterator` for a new one only on its first receive or where the kept one is refused, expired after five minutes unused or its shard gone. The origin URI is `aws-kinesis://stream/shard/sequence`. Nothing is claimed.
 
-A Location signs as the access key ID its `access_key_id` setting names, with the secret access key its `secret` holds: a `password` secret kept in the Administration Database and never in configuration, read at each request, so one set or replaced reaches the next request without a restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25). A Location naming a secret and no `access_key_id` is refused as the node starts: Signature Version 4 names the access key ID with every signature (`aws::access_key`).
+## Acknowledgement
 
-A Receive Location reads on with the `NextShardIterator` the last read handed back, and asks `GetShardIterator` for a new one only on its first receive or where the kept one is refused — expired after five minutes unused, or its shard gone. Until 2026-09-28 every receive asked for a new iterator.
+A shard is read, never consumed, so what an acknowledgement moves is the transport's own place: the sequence number of the last record the runtime accepted after its whole receive cycle (runtime-model section 5; `reading::Reading`). Each record is handed on whole.
 
-## How a received record is acknowledged
+- **Accepted** moves the place to that record, only where it stands at the record before it (`transport::contiguous::Contiguous`); the last record's acceptance keeps the read's `NextShardIterator`.
+- **Refused** moves the place the same way: a shard has no place to reject a record into, and a refused record is not read again (the runtime audited the refusal).
+- **Failed** moves nothing and drops the iterator, so the next receive asks `GetShardIterator` for the records after the place and reads the failed record and every one after it again: at least once, never a skip.
 
-A shard is read, never consumed, so what an acknowledgement moves is the transport's own place: the sequence number of the last record the runtime accepted after its whole receive cycle (runtime-model section 5). Each record is handed on whole. Accepted moves the place to that record only where it stands at the record before it (`transport::contiguous::Contiguous`), and the last record's acceptance keeps the read's `NextShardIterator`; Refused moves the place the same way: a shard has no place to reject a record into, and a refused record is not read again (the runtime audited the refusal). Failed moves nothing and drops the iterator, so the next receive asks `GetShardIterator` for the records after the place and reads the failed record and every one after it again — at-least-once, never a skip. Acceptance and refusal cost no request; a failed cycle costs one `GetShardIterator` on the next receive.
+Acceptance and refusal cost no request; a failed cycle costs one `GetShardIterator` on the next receive.
 
-Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1): the transport holds them and hands them to every client it makes, so a call costs one exchange and not a connect, a TLS handshake and a `Connection: close`, as it did until 2026-09-27.
+## Security
+
+- **The wire.** Reads and puts alike go over Xmip's TLS (Transport Layer Security), [xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls), wherever the endpoint is `https://`: the http technology's TLS, which its `tls` feature turns on. A stand-in's `http://` endpoint is in the clear.
+- **What it presents.** Every read and put carries a Signature Version 4 signature in `Authorization` (`Configured::FRAMES`, `aws::signing::FRAMES`), under the `kinesis` scope (`client::SERVICE`) and the Location's `region`, made by [xmip-core-authenticate-aws-sigv4](https://github.com/xmip-io/xmip-core-authenticate-aws-sigv4). Whose secret signs, and when, is [the AWS crate's](https://github.com/xmip-io/xmip-core-transport-aws#signing) to say.
+- **The far end** (`Session`, `KinesisTransport::admitting`) answers a request its admission refuses `403 InvalidSignatureException`.
+- **Not spoken yet.** Nothing the service's protocol defines (open problem 278).
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `region`, `access_key_id`, `stream`, `shard`, `partition_key` and `timeout`, and `SCHEMES`, `aws-kinesis`; `access_key_id` is the AWS crate's, which this crate's declaration takes by that crate's own `declaration` feature, and `shard` defaults to the crate's `SHARD`, built with the declaration. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the http technology, and with it TLS — are behind the default feature, and `tls`, which is code, turns the default on with it. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a Kinesis Location's settings, its `access_key_id` among them, though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme, `aws-kinesis`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). `access_key_id` is the AWS crate's, taken by that crate's own `declaration` feature, and `shard` defaults to the crate's `SHARD`, built with the declaration.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `region` | both | required | the AWS region requests are signed for |
+| `access_key_id` | both | optional | the access key ID requests are signed as |
+| `stream` | both | required | the data stream read from, and put to by default |
+| `shard` | receive | `shardId-000000000000` | the shard read |
+| `partition_key` | send | optional | the key a record is put under; one fixed key when left out |
+| `timeout` | both | optional | how long an endpoint that stops answering is waited on |
 
 ## Verification
 

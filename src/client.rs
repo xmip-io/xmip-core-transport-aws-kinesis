@@ -2,7 +2,7 @@
 //! request over one connection to the Kinesis endpoint.
 //!
 //! The endpoint is the service — `https://kinesis.eu-north-1.amazonaws.com`
-//! in the cloud, `http://127.0.0.1:4566` for a stand-in — and every
+//! at AWS, `http://127.0.0.1:4566` for a stand-in — and every
 //! request is a `POST` to `/` naming its action. A stream is read a shard
 //! at a time through an iterator: ask for one at a position, take records
 //! with it, continue with the one the answer hands back.
