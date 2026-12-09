@@ -20,6 +20,7 @@
 //!                 the scheme its address is written with
 //! configured.rs   how a Location is configured through that declaration,
 //!                 and the origin a record is written with
+//! loopback.rs     the transport as its own far end, through that session
 //! ```
 //!
 //! The endpoint, HTTP itself and the judgment of an answer come from the
@@ -47,7 +48,7 @@
 //! technology's name. A send target is a stream name, or empty for this
 //! transport's own.
 //!
-//! The transport is its own far end (ADR-0051): [`Loopback`] stands the
+//! The transport is its own far end (ADR-0051): its `Loopback` stands the
 //! session up at the endpoint's authority and takes the one put.
 //!
 //! **Built with its `declaration` feature alone** the crate is
@@ -60,12 +61,12 @@ mod configured;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 mod reading;
 #[cfg(feature = "default")]
 pub mod session;
 
-#[cfg(feature = "default")]
-use std::net::TcpListener;
 #[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
@@ -78,7 +79,7 @@ pub use client::{Client, MAX_RECORDS, Position, Record};
 #[cfg(feature = "default")]
 use http::endpoint::Connections;
 #[cfg(feature = "default")]
-use net::{Endpoint, ceiling};
+use net::ceiling;
 #[cfg(feature = "default")]
 use reading::Reading;
 #[cfg(feature = "default")]
@@ -86,13 +87,9 @@ pub use session::{Event, Session};
 #[cfg(feature = "default")]
 use transport::admit::Admit;
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::error::Result;
 #[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
-#[cfg(feature = "default")]
-use transport::{ArrivalIdentity, listening::Listening, socket};
-#[cfg(feature = "default")]
-use transport::{Arrived, Configured, Directions, Transport};
+use transport::{Arrived, Directions, Transport};
 
 /// Kinesis as the JSON 1.1 protocol names it: the prefix of every target,
 /// and the exceptions that say come back — a shard's throughput, the
@@ -121,6 +118,8 @@ pub const fn ceiling() -> usize {
 #[cfg(feature = "declaration")]
 pub const SHARD: &str = "shardId-000000000000";
 
+/// A data stream and its shard, as a Location puts records on it and
+/// reads them on.
 #[cfg(feature = "default")]
 pub struct KinesisTransport {
     endpoint: String,
@@ -141,6 +140,24 @@ pub struct KinesisTransport {
     /// What the far end this transport stands admits each request
     /// through; none takes every request.
     admit: Option<Arc<dyn Admit>>,
+}
+
+#[cfg(feature = "default")]
+impl std::fmt::Debug for KinesisTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KinesisTransport")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("stream", &self.stream)
+            .field("shard", &self.shard)
+            .field("access_key", &self.access_key)
+            .field("partition_key", &self.partition_key)
+            .field("reading", &self.reading)
+            .field("timeout", &self.timeout)
+            .field("presenting", &self.presenting)
+            .field("admitting", &self.admit.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -320,71 +337,15 @@ impl Transport for KinesisTransport {
     }
 }
 
-#[cfg(feature = "default")]
-impl KinesisTransport {
-    /// Both ends on this machine: the session stands in for Kinesis on an
-    /// ephemeral local port, one stream and one access key ID the near end
-    /// signs as, the loopback timeout on both sides. The far end takes
-    /// every request until it is handed what admits one
-    /// ([`KinesisTransport::admitting`]).
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("http://127.0.0.1:0", "eu-north-1", "orders")
-            .with_access_key("AKID")
-            .keyed_by("loopback")
-            .timing_out_after(LOOPBACK_TIMEOUT)
-    }
-
-    /// A fresh near end aimed at the session at `address`, signing as this
-    /// transport does, with its stream and partition key.
-    fn aimed_at(&self, address: &str) -> Self {
-        let mut near = Self::new(format!("http://{address}"), &self.region, &self.stream)
-            .with_access_key(&self.access_key)
-            .keyed_by(&self.partition_key);
-        near.presenting.clone_from(&self.presenting);
-        match self.timeout {
-            Some(timeout) => near.timing_out_after(timeout),
-            None => near,
-        }
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for KinesisTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "the broker delivers it and names no sender; the peer is the broker",
-        )
-    }
-
-    fn ceiling(&self) -> Option<usize> {
-        Some(ceiling())
-    }
-
-    /// The session, bound at the endpoint's authority — `127.0.0.1:0` for
-    /// the loopback — holding this transport's stream.
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        let mut session = self.session();
-        Ok(Box::new(Listening::new(
-            move |listener: &TcpListener| match session.serve_one(listener)? {
-                Event::Put(arrived) => Ok(arrived),
-                other => Err(protocol_error(format!("{other:?} where a put was due"))),
-            },
-            socket::bind_tcp(&Endpoint::parse(&self.endpoint)?.address())?,
-        )))
-    }
-
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        self.aimed_at(address).send("", payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::assert_matches;
+    use std::net::TcpListener;
     use std::thread::JoinHandle;
+    use transport::loopback::Loopback;
     use transport::secured::Kept;
+    use transport::socket;
     use transport::{Configured, Taken};
     use xcore::settings::Applies;
 
@@ -643,17 +604,12 @@ mod tests {
         assert!(failure.message.contains("1048576"), "{failure}");
     }
 
-    /// The payloads a record must carry whole, and one at the brim.
+    /// The payloads a record must carry whole: the capability's edge
+    /// payloads (`transport::payload`), and one at the brim.
     fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("the brim", vec![b'k'; ceiling()]),
-        ]
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("the brim", vec![b'k'; ceiling()]));
+        edges
     }
 
     #[test]

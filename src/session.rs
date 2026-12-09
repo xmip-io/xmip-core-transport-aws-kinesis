@@ -12,6 +12,7 @@
 //! index into it, in the clear, because nothing here needs to hide it.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,6 +53,7 @@ pub struct Held {
     pub data: Vec<u8>,
 }
 
+/// The far end: one region's streams, each one shard held in memory.
 pub struct Session {
     region: String,
     /// What admits each request; none takes every one.
@@ -59,6 +61,18 @@ pub struct Session {
     streams: BTreeMap<String, Vec<Held>>,
     next: u64,
     timeout: Option<Duration>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("region", &self.region)
+            .field("admitting", &self.admit.is_some())
+            .field("streams", &self.streams.len())
+            .field("next", &self.next)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Session {
@@ -110,11 +124,8 @@ impl Session {
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        let admitted = self
-            .admit
-            .as_ref()
-            .map(|admit| aws::signing::admitted(admit.as_ref(), SERVICE, &self.region, request));
-        if let Some(Err(failure)) = admitted {
+        let admit = self.admit.as_deref();
+        if let Some(failure) = aws::signing::not_admitted(admit, SERVICE, &self.region, request) {
             return refused(403, "InvalidSignatureException", &failure.message);
         }
         let document = match json::document(request) {

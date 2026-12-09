@@ -7,6 +7,7 @@
 //! at a time through an iterator: ask for one at a position, take records
 //! with it, continue with the one the answer hands back.
 
+use std::fmt;
 use std::time::Duration;
 
 use codec::base64;
@@ -57,6 +58,7 @@ impl Position<'_> {
     }
 }
 
+/// One Kinesis endpoint as a Location speaks to it, each request signed.
 pub struct Client {
     endpoint: Endpoint,
     signer: Signer,
@@ -64,6 +66,16 @@ pub struct Client {
     /// The connections kept to the service, shared with the transport
     /// that made this client.
     connections: Connections,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("endpoint", &self.endpoint)
+            .field("signer", &self.signer)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {
@@ -151,7 +163,8 @@ impl Client {
     }
 
     /// Up to `limit` records from `iterator`, and the iterator to continue
-    /// with — `None` where the shard is closed.
+    /// with — `None` where the shard is closed. Named for Kinesis's own
+    /// action, `GetRecords`, not a getter.
     ///
     /// # Errors
     /// Where the iterator is spent, or the endpoint refused, could not be
