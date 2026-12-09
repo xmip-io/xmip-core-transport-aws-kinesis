@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that arrive as records on a Kinesis data stream. One record is
 //! one Stream, its sequence number kept beside it.
@@ -221,11 +230,9 @@ impl KinesisTransport {
     pub fn client(&self) -> Result<Client> {
         let presenting = self.presenting.clone();
         let client = Client::new(&self.endpoint, &self.region, &self.access_key, presenting)?;
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+        Ok(client
+            .sharing(self.connections.clone())
+            .timing_out_after(self.timeout))
     }
 
     /// A far end that holds this transport's stream and admits each request
@@ -234,11 +241,9 @@ impl KinesisTransport {
     /// run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.region, self.admit.clone()).with_stream(&self.stream);
-        match self.timeout {
-            Some(timeout) => session.timing_out_after(timeout),
-            None => session,
-        }
+        Session::new(&self.region, self.admit.clone())
+            .with_stream(&self.stream)
+            .timing_out_after(self.timeout)
     }
 
     /// The sequence number of the last record accepted, where one has been.
@@ -283,15 +288,16 @@ impl Transport for KinesisTransport {
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let most = u16::try_from(most).map_or(MAX_RECORDS, |most| most.min(MAX_RECORDS));
         let client = self.client()?;
-        let mut iterator = self.reading.iterator();
         let position = self.reading.position.at();
         // The iterator the last read handed back, where it is still good;
         // a new one from the position where it is missing or failed —
-        // expired after five minutes unused, or its shard gone.
-        let kept = iterator
-            .take()
+        // expired after five minutes unused, or its shard gone, which is
+        // why a kept iterator's failure is dropped here and not returned.
+        let kept = self
+            .reading
+            .taken()
             .and_then(|iterator| client.get_records(&iterator, most).ok());
-        let (records, next) = if let Some(read) = kept {
+        let (records, mut next) = if let Some(read) = kept {
             read
         } else {
             let from = position
@@ -301,18 +307,21 @@ impl Transport for KinesisTransport {
             client.get_records(&iterator, most)?
         };
         if records.is_empty() {
-            *iterator = next;
+            self.reading.keep(next);
             return Ok(Vec::new());
         }
         // The iterator is kept by the last record's acceptance, not here.
-        drop(iterator);
         let mut after = position;
-        let last = records.len() - 1;
         let mut arrived = Vec::with_capacity(records.len());
-        for (at, record) in records.into_iter().enumerate() {
+        let mut records = records.into_iter().peekable();
+        while let Some(record) = records.next() {
             let sequence_number = record.sequence_number;
             let origin = configured::origin(&self.stream, &self.shard, &sequence_number);
-            let kept = if at == last { next.clone() } else { None };
+            let kept = if records.peek().is_none() {
+                next.take()
+            } else {
+                None
+            };
             let acknowledgement =
                 self.reading
                     .acknowledgement(after.clone(), sequence_number.clone(), kept);
@@ -483,7 +492,7 @@ mod tests {
         // expired one is: the refusal, a new iterator and its read.
         let far_end = serve(near.session(), listener, 4);
         near.send("", b"after").expect("put");
-        *near.reading.iterator() = Some("orders/expired".to_string());
+        near.reading.keep(Some("orders/expired".to_string()));
         let arrived = taken(near.receive().expect("received"));
         assert_eq!(arrived.len(), 1);
         assert_eq!(arrived[0].bytes, b"after");
@@ -625,7 +634,7 @@ mod tests {
             arrived.origin_uri
         );
         assert_eq!(kinesis.name(), "aws-kinesis");
-        assert!(kinesis.refuses(&[0, 0xff]).is_none(), "bytes are bytes");
+        assert_eq!(kinesis.refuses(&[0, 0xff]), None, "bytes are bytes");
     }
 
     #[test]
@@ -672,7 +681,11 @@ mod tests {
         kept.set("partner-x.kinesis", xcore::SecretKind::Password, &drawn);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
         let far = Session::new("eu-north-1", Some(gate)).with_stream("orders");
-        let far_end = serve(far.timing_out_after(Duration::from_secs(2)), listener, 1);
+        let far_end = serve(
+            far.timing_out_after(Some(Duration::from_secs(2))),
+            listener,
+            1,
+        );
         near.send("", b"UNA").expect("signed with the secret");
         let (_, events) = far_end.join().expect("thread");
         assert_matches!(&events[0], Event::Put(taken) if taken.bytes == b"UNA");

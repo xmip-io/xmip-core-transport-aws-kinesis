@@ -33,10 +33,8 @@ impl KinesisTransport {
             .with_access_key(&self.access_key)
             .keyed_by(&self.partition_key);
         near.presenting.clone_from(&self.presenting);
-        match self.timeout {
-            Some(timeout) => near.timing_out_after(timeout),
-            None => near,
-        }
+        near.timeout = self.timeout;
+        near
     }
 }
 

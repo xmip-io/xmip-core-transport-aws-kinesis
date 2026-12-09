@@ -7,7 +7,6 @@
 //! at a time through an iterator: ask for one at a position, take records
 //! with it, continue with the one the answer hands back.
 
-use std::fmt;
 use std::time::Duration;
 
 use codec::base64;
@@ -16,9 +15,8 @@ use transport::Presenting;
 use transport::error::{Result, protocol_error};
 
 use crate::KINESIS;
-use aws::signing::Signer;
-use http::endpoint::{Connections, Offer};
-use net::Endpoint;
+use aws::json;
+use http::endpoint::Connections;
 
 /// The service both ends sign and admit a request for, the scope's second
 /// half beside the region.
@@ -58,24 +56,11 @@ impl Position<'_> {
     }
 }
 
-/// One Kinesis endpoint as a Location speaks to it, each request signed.
+/// One Kinesis endpoint as a Location speaks to it, each request signed
+/// (`aws::client`).
+#[derive(Debug)]
 pub struct Client {
-    endpoint: Endpoint,
-    signer: Signer,
-    timeout: Option<Duration>,
-    /// The connections kept to the service, shared with the transport
-    /// that made this client.
-    connections: Connections,
-}
-
-impl fmt::Debug for Client {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Client")
-            .field("endpoint", &self.endpoint)
-            .field("signer", &self.signer)
-            .field("timeout", &self.timeout)
-            .finish_non_exhaustive()
-    }
+    aws: aws::client::Client,
 }
 
 impl Client {
@@ -92,29 +77,34 @@ impl Client {
         access_key: &str,
         presenting: Option<Presenting>,
     ) -> Result<Self> {
-        let endpoint = Endpoint::parse(endpoint)?;
-        let signer = http::signed::Signer::new(presenting, access_key, &endpoint, "aws-kinesis");
         Ok(Self {
-            endpoint,
-            signer: Signer::new(SERVICE, region, signer),
-            timeout: None,
-            connections: Connections::new(),
+            aws: aws::client::Client::new(
+                endpoint,
+                SERVICE,
+                region,
+                access_key,
+                presenting,
+                "aws-kinesis",
+            )?,
         })
     }
 
-    /// Give up on an endpoint that stops answering after `timeout`.
+    /// Give up on an endpoint that stops answering after `timeout`; wait
+    /// as long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
+    pub fn timing_out_after(self, timeout: Option<Duration>) -> Self {
+        Self {
+            aws: self.aws.timing_out_after(timeout),
+        }
     }
 
     /// Keep connections among `connections`, which the transport holds
     /// across every client it makes.
     #[must_use]
-    pub fn sharing(mut self, connections: Connections) -> Self {
-        self.connections = connections;
-        self
+    pub fn sharing(self, connections: Connections) -> Self {
+        Self {
+            aws: self.aws.sharing(connections),
+        }
     }
 
     /// Put `bytes` as one record on `stream` under `partition_key`, and
@@ -153,8 +143,10 @@ impl Client {
             "ShardId": shard,
             "ShardIteratorType": position.kind(),
         });
-        if let Position::After(sequence_number) = position {
-            document["StartingSequenceNumber"] = sequence_number.into();
+        if let Position::After(sequence_number) = position
+            && let Some(fields) = document.as_object_mut()
+        {
+            fields.insert("StartingSequenceNumber".to_string(), sequence_number.into());
         }
         Ok(text(
             &self.call("GetShardIterator", &document)?,
@@ -172,33 +164,30 @@ impl Client {
     pub fn get_records(&self, iterator: &str, limit: u16) -> Result<(Vec<Record>, Option<String>)> {
         let document = json!({ "ShardIterator": iterator, "Limit": limit });
         let answer = self.call("GetRecords", &document)?;
-        let records = answer["Records"]
-            .as_array()
+        let records = answer
+            .get("Records")
+            .and_then(Value::as_array)
             .map(|records| records.iter().map(record).collect::<Result<Vec<_>>>())
             .transpose()?
             .unwrap_or_default();
-        let next = answer["NextShardIterator"].as_str().map(str::to_string);
+        let next = answer
+            .get("NextShardIterator")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         Ok((records, next))
     }
 
     fn call(&self, action: &str, document: &Value) -> Result<Value> {
-        let request = KINESIS
-            .request(action, document)
-            .header("Host", &self.endpoint.authority());
-        let signed = self.signer.sign(request)?;
-        let answer =
-            self.connections
-                .exchange(&self.endpoint, self.timeout, Offer::Http11, &signed)?;
-        KINESIS.judge(answer)
+        KINESIS.judge(self.aws.exchange(KINESIS.request(action, document))?)
     }
 }
 
 fn text(document: &Value, name: &str) -> String {
-    document[name].as_str().unwrap_or_default().to_string()
+    json::field(document, name).to_string()
 }
 
 fn record(value: &Value) -> Result<Record> {
-    let data = base64::decode(value["Data"].as_str().unwrap_or_default())
+    let data = base64::decode(json::field(value, "Data"))
         .map_err(|e| protocol_error(format!("a record whose Data is not base64: {e}")))?;
     Ok(Record {
         sequence_number: text(value, "SequenceNumber"),
@@ -227,7 +216,7 @@ mod tests {
         let far_end = std::thread::spawn(move || {
             let mut session = Session::new("eu-north-1", Some(gate))
                 .with_stream("orders")
-                .timing_out_after(Duration::from_secs(2));
+                .timing_out_after(Some(Duration::from_secs(2)));
             let events: Vec<Event> = (0..7)
                 .map(|_| session.serve_one(&listener).expect("served"))
                 .collect();
@@ -237,7 +226,7 @@ mod tests {
         let endpoint = format!("http://{address}");
         let client = Client::new(&endpoint, "eu-north-1", "AKID", Some(presenting))
             .expect("endpoint")
-            .timing_out_after(Duration::from_secs(2));
+            .timing_out_after(Some(Duration::from_secs(2)));
         let (shard, first) = client
             .put_record("orders", "k1", b"UNA:+.? '")
             .expect("put");
@@ -259,7 +248,7 @@ mod tests {
             .expect("iterator");
         let (records, _) = client.get_records(&iterator, 10).expect("records");
         assert_eq!(records.len(), 1, "after the first");
-        assert!(next.is_some(), "the shard stays open");
+        assert_matches!(next, Some(_), "the shard stays open");
         let missing = client
             .shard_iterator("invoices", &shard, Position::Oldest)
             .expect_err("no such stream");
@@ -280,7 +269,7 @@ mod tests {
 
     #[test]
     fn what_is_not_an_endpoint_is_refused_and_nobody_listening_is_retryable() {
-        assert!(Client::new("kinesis.local", "r", "a", None).is_err());
+        assert_matches!(Client::new("kinesis.local", "r", "a", None), Err(_));
         let client = Client::new("http://127.0.0.1:1", "r", "a", None).expect("endpoint");
         assert!(
             client
@@ -289,6 +278,6 @@ mod tests {
                 .retryable
         );
         assert_eq!(Position::Latest.kind(), "LATEST");
-        assert!(record(&json!({ "Data": "not base64!" })).is_err());
+        assert_matches!(record(&json!({ "Data": "not base64!" })), Err(_));
     }
 }
