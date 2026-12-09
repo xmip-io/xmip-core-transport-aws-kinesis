@@ -322,9 +322,11 @@ impl Transport for KinesisTransport {
             } else {
                 None
             };
+            // The position before this record moves into its
+            // acknowledgement; this one's becomes the next record's.
             let acknowledgement =
                 self.reading
-                    .acknowledgement(after.clone(), sequence_number.clone(), kept);
+                    .acknowledgement(after, sequence_number.clone(), kept);
             after = Some(sequence_number);
             arrived.push(Arrived::whole(origin, record.data, acknowledgement).detected());
         }

@@ -118,11 +118,15 @@ impl Client {
         partition_key: &str,
         bytes: &[u8],
     ) -> Result<(String, String)> {
-        let document = json!({
+        let mut document = json!({
             "StreamName": stream,
             "PartitionKey": partition_key,
-            "Data": base64::encode(bytes),
         });
+        // The payload's base64 moves into the document: `json!` would copy
+        // it, the whole record once more.
+        if let Some(fields) = document.as_object_mut() {
+            fields.insert("Data".to_string(), Value::String(base64::encode(bytes)));
+        }
         let answer = self.call("PutRecord", &document)?;
         Ok((text(&answer, "ShardId"), text(&answer, "SequenceNumber")))
     }
