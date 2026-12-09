@@ -406,10 +406,9 @@ mod tests {
 
     #[test]
     fn a_send_location_puts_to_its_stream_and_a_target_naming_another_wins() {
-        use xcore::settings::Given;
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        use xcore::settings::given;
         let location = "aws-kinesis://kinesis.eu-north-1.amazonaws.com";
-        let given = [text("region", "eu-north-1"), text("stream", "orders")];
+        let given = [given("region", "eu-north-1"), given("stream", "orders")];
         let sent = KinesisTransport::open(location, Applies::Send, &given).expect("built");
         assert_eq!(
             sent.resolve(KinesisTransport::own_target(location)),
@@ -420,14 +419,13 @@ mod tests {
 
     #[test]
     fn kinesis_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(KinesisTransport::SETTINGS.problems(), Vec::<String>::new());
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        use xcore::settings::given;
+        KinesisTransport::SETTINGS.assert_sound();
         let endpoint = "https://kinesis.eu-north-1.amazonaws.com";
         let received = KinesisTransport::open(
             endpoint,
             Applies::Receive,
-            &[text("region", "eu-north-1"), text("stream", "orders")],
+            &[given("region", "eu-north-1"), given("stream", "orders")],
         )
         .expect("built");
         assert_eq!(received.endpoint, endpoint);
@@ -440,17 +438,17 @@ mod tests {
             endpoint,
             Applies::Send,
             &[
-                text("region", "eu-north-1"),
-                text("stream", "orders"),
-                text("partition_key", "customer"),
-                text("timeout", "5s"),
+                given("region", "eu-north-1"),
+                given("stream", "orders"),
+                given("partition_key", "customer"),
+                given("timeout", "5s"),
             ],
         )
         .expect("built");
         assert_eq!(sent.partition_key, "customer");
         assert_eq!(sent.timeout, Some(Duration::from_secs(5)));
         let Err(refused) =
-            KinesisTransport::open(endpoint, Applies::Send, &[text("region", "eu-north-1")])
+            KinesisTransport::open(endpoint, Applies::Send, &[given("region", "eu-north-1")])
         else {
             panic!("the stream is required");
         };
@@ -691,15 +689,14 @@ mod tests {
     /// 2026-11-25).
     #[test]
     fn a_location_signs_with_the_secret_it_names_as_its_access_key_id() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let endpoint = format!("http://{address}");
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let given = [
-            text("region", "eu-north-1"),
-            text("stream", "orders"),
-            text("access_key_id", "AKIDPROBE"),
+            given("region", "eu-north-1"),
+            given("stream", "orders"),
+            given("access_key_id", "AKIDPROBE"),
         ];
         let kept = Arc::new(Kept::default());
         let near = KinesisTransport::open(&endpoint, Applies::Send, &given)
