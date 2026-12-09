@@ -213,15 +213,10 @@ mod tests {
         let (kept, secret) = (Arc::new(Kept::default()), Kept::drawn());
         kept.set("partner-x.kinesis", SecretKind::Password, &secret);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", &secret);
-        let far_end = std::thread::spawn(move || {
-            let mut session = Session::new("eu-north-1", Some(gate))
-                .with_stream("orders")
-                .timing_out_after(Some(Duration::from_secs(2)));
-            let events: Vec<Event> = (0..7)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        });
+        let session = Session::new("eu-north-1", Some(gate))
+            .with_stream("orders")
+            .timing_out_after(Some(Duration::from_secs(2)));
+        let far_end = http::fixture::serving(session, listener, 7, Session::serve_one);
         let presenting = kept.presenting_in("partner-x.kinesis", aws::signing::OWN);
         let endpoint = format!("http://{address}");
         let client = Client::new(&endpoint, "eu-north-1", "AKID", Some(presenting))

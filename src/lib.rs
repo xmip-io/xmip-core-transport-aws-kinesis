@@ -349,9 +349,8 @@ impl Transport for KinesisTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::fixture;
     use std::assert_matches;
-    use std::net::TcpListener;
-    use std::thread::JoinHandle;
     use transport::loopback::Loopback;
     use transport::secured::Kept;
     use transport::socket;
@@ -364,7 +363,7 @@ mod tests {
     fn node(endpoint: &str, secret: &str) -> KinesisTransport {
         let kept = Arc::new(Kept::default());
         kept.set("partner-x.kinesis", xcore::SecretKind::Password, secret);
-        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", secret);
+        let gate = fixture::admitting(aws::signing::OWN[0], "AKID", secret);
         KinesisTransport::new(endpoint, "eu-north-1", "orders")
             .with_access_key("AKID")
             .admitting(gate)
@@ -427,26 +426,13 @@ mod tests {
         assert!(refused.message.contains("\"stream\""), "{refused}");
     }
 
-    fn serve(
-        mut session: Session,
-        listener: TcpListener,
-        requests: usize,
-    ) -> JoinHandle<(Session, Vec<Event>)> {
-        std::thread::spawn(move || {
-            let events = (0..requests)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        })
-    }
-
     #[test]
     fn what_is_put_to_a_session_is_read_back_in_order_and_the_place_moves_on() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let near = node(&format!("http://{address}"), "secret");
         // Two puts, a receive, an empty receive, a put, a receive: an
         // iterator for the first receive, and a read for each.
-        let far_end = serve(near.session(), listener, 7);
+        let far_end = fixture::serving(near.session(), listener, 7, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own stream");
         near.send("orders", &[0, 0xff, b'\r', b'\n'])
             .expect("a stream");
@@ -490,7 +476,7 @@ mod tests {
         let near = node(&format!("http://{address}"), "secret");
         // A put, then a receive whose kept iterator is refused, as an
         // expired one is: the refusal, a new iterator and its read.
-        let far_end = serve(near.session(), listener, 4);
+        let far_end = fixture::serving(near.session(), listener, 4, Session::serve_one);
         near.send("", b"after").expect("put");
         near.reading.keep(Some("orders/expired".to_string()));
         let arrived = taken(near.receive().expect("received"));
@@ -517,7 +503,7 @@ mod tests {
         let near = node(&format!("http://{address}"), "secret");
         // Three puts; a read refusing the second; the kept iterator reads
         // nothing.
-        let far_end = serve(near.session(), listener, 6);
+        let far_end = fixture::serving(near.session(), listener, 6, Session::serve_one);
         for payload in [&b"C1"[..], b"C2", b"C3"] {
             near.send("", payload).expect("put");
         }
@@ -542,7 +528,7 @@ mod tests {
         let near = node(&format!("http://{address}"), "secret");
         // Three puts; a read failing the second; a new iterator after the
         // first and its read; then the kept iterator reads nothing.
-        let far_end = serve(near.session(), listener, 8);
+        let far_end = fixture::serving(near.session(), listener, 8, Session::serve_one);
         for payload in [&b"C1"[..], b"C2", b"C3"] {
             near.send("", payload).expect("put");
         }
@@ -572,7 +558,8 @@ mod tests {
     #[test]
     fn a_wrong_secret_is_refused_with_kinesiss_own_status_and_exception() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x", "secret").session(), listener, 1);
+        let session = node("http://x", "secret").session();
+        let far_end = fixture::serving(session, listener, 1, Session::serve_one);
         let failure = node(&format!("http://{address}"), "wrong")
             .send("", b"x")
             .expect_err("refused");
@@ -679,13 +666,11 @@ mod tests {
         );
 
         kept.set("partner-x.kinesis", xcore::SecretKind::Password, &drawn);
-        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
-        let far = Session::new("eu-north-1", Some(gate)).with_stream("orders");
-        let far_end = serve(
-            far.timing_out_after(Some(Duration::from_secs(2))),
-            listener,
-            1,
-        );
+        let gate = fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
+        let far = Session::new("eu-north-1", Some(gate))
+            .with_stream("orders")
+            .timing_out_after(Some(Duration::from_secs(2)));
+        let far_end = fixture::serving(far, listener, 1, Session::serve_one);
         near.send("", b"UNA").expect("signed with the secret");
         let (_, events) = far_end.join().expect("thread");
         assert_matches!(&events[0], Event::Put(taken) if taken.bytes == b"UNA");
