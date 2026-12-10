@@ -12,6 +12,7 @@
 //! index into it, in the clear, because nothing here needs to hide it.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,6 +53,7 @@ pub struct Held {
     pub data: Vec<u8>,
 }
 
+/// The far end: one region's streams, each one shard held in memory.
 pub struct Session {
     region: String,
     /// What admits each request; none takes every one.
@@ -59,6 +61,18 @@ pub struct Session {
     streams: BTreeMap<String, Vec<Held>>,
     next: u64,
     timeout: Option<Duration>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("region", &self.region)
+            .field("admitting", &self.admit.is_some())
+            .field("streams", &self.streams.len())
+            .field("next", &self.next)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Session {
@@ -82,10 +96,11 @@ impl Session {
         self
     }
 
-    /// Give up on a client that stops mid-request after `timeout`.
+    /// Give up on a client that stops mid-request after `timeout`; wait as
+    /// long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+    pub const fn timing_out_after(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -101,20 +116,12 @@ impl Session {
     /// # Errors
     /// Where the connection could not be accepted, broke, or sent nothing.
     pub fn serve_one(&mut self, listener: &TcpListener) -> Result<Event> {
-        // A far end holds no Clock: its one request counts on the
-        // operating system's.
-        let clock = std::sync::Arc::new(xcore::SystemClock);
-        server::serve_one(listener, self.timeout, clock, |request| {
-            self.answer(request)
-        })
+        server::serve_one_at_far_end(listener, self.timeout, |request| self.answer(request))
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        let admitted = self
-            .admit
-            .as_ref()
-            .map(|admit| aws::signing::admitted(admit.as_ref(), SERVICE, &self.region, request));
-        if let Some(Err(failure)) = admitted {
+        let admit = self.admit.as_deref();
+        if let Some(failure) = aws::signing::not_admitted(admit, SERVICE, &self.region, request) {
             return refused(403, "InvalidSignatureException", &failure.message);
         }
         let document = match json::document(request) {
@@ -134,18 +141,21 @@ impl Session {
     }
 
     fn put(&mut self, document: &Value) -> (Event, Response) {
-        let stream = field(document, "StreamName");
-        let Ok(data) = base64::decode(field(document, "Data")) else {
+        let stream = json::field(document, "StreamName");
+        let Ok(data) = base64::decode(json::field(document, "Data")) else {
             return refused(400, "SerializationException", "Data that is not base64");
         };
         let Some(held) = self.streams.get_mut(stream) else {
             return refused(400, "ResourceNotFoundException", "no such stream");
         };
+        let Some(following) = self.next.checked_add(1) else {
+            return refused(500, "InternalFailure", "every sequence number is spent");
+        };
         let sequence_number = format!("{:021}", self.next);
-        self.next += 1;
+        self.next = following;
         held.push(Held {
             sequence_number: sequence_number.clone(),
-            partition_key: field(document, "PartitionKey").to_string(),
+            partition_key: json::field(document, "PartitionKey").to_string(),
             data: data.clone(),
         });
         let answer = json!({ "ShardId": SHARD, "SequenceNumber": sequence_number });
@@ -156,21 +166,22 @@ impl Session {
     }
 
     fn iterate(&self, document: &Value) -> (Event, Response) {
-        let stream = field(document, "StreamName");
-        let kind = field(document, "ShardIteratorType");
+        let stream = json::field(document, "StreamName");
+        let kind = json::field(document, "ShardIteratorType");
         let Some(held) = self.streams.get(stream) else {
             return refused(400, "ResourceNotFoundException", "no such stream");
         };
-        if field(document, "ShardId") != SHARD {
+        if json::field(document, "ShardId") != SHARD {
             return refused(400, "ResourceNotFoundException", "no such shard");
         }
         let at = match kind {
             "TRIM_HORIZON" => 0,
             "LATEST" => held.len(),
             "AFTER_SEQUENCE_NUMBER" => {
-                let after = field(document, "StartingSequenceNumber");
-                match held.iter().position(|r| r.sequence_number == after) {
-                    Some(at) => at + 1,
+                let after = json::field(document, "StartingSequenceNumber");
+                let found = held.iter().position(|r| r.sequence_number == after);
+                match found.and_then(|at| at.checked_add(1)) {
+                    Some(at) => at,
                     None => return refused(400, "InvalidArgumentException", "no such sequence"),
                 }
             }
@@ -192,7 +203,7 @@ impl Session {
     }
 
     fn read(&self, document: &Value) -> (Event, Response) {
-        let Some((stream, at)) = field(document, "ShardIterator").rsplit_once('/') else {
+        let Some((stream, at)) = json::field(document, "ShardIterator").rsplit_once('/') else {
             return refused(
                 400,
                 "InvalidArgumentException",
@@ -206,9 +217,14 @@ impl Session {
                 "an iterator not handed out",
             );
         };
-        let limit = document["Limit"]
-            .as_u64()
-            .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        let limit = document.get("Limit").and_then(Value::as_u64);
+        let Ok(limit) = limit.map_or(Ok(usize::MAX), usize::try_from) else {
+            return refused(
+                400,
+                "InvalidArgumentException",
+                "a Limit beyond what is held",
+            );
+        };
         let taken: Vec<Value> = held
             .iter()
             .skip(at)
@@ -224,7 +240,8 @@ impl Session {
         let count = taken.len();
         let answer = json!({
             "Records": taken,
-            "NextShardIterator": iterator(stream, at + count),
+            // Never past the end: a record was taken only where one stood.
+            "NextShardIterator": iterator(stream, at.saturating_add(count)),
             "MillisBehindLatest": 0,
         });
         (
@@ -241,10 +258,6 @@ fn iterator(stream: &str, at: usize) -> String {
     format!("{stream}/{at}")
 }
 
-fn field<'a>(document: &'a Value, name: &str) -> &'a str {
-    document[name].as_str().unwrap_or_default()
-}
-
 fn refused(status: u16, kind: &str, message: &str) -> (Event, Response) {
     (
         Event::Refused(kind.to_string()),
@@ -255,19 +268,11 @@ fn refused(status: u16, kind: &str, message: &str) -> (Event, Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws::fixture::signed_by;
     use std::assert_matches;
 
-    /// `request` signed as the stand-in mechanism signs by `secret`
-    /// (`transport::stand_in`; ADR-0068).
-    fn signed_by(request: Request, secret: &str) -> Request {
-        let said = format!("{} {secret}", aws::signing::SCHEME);
-        request
-            .header("Host", "kinesis.local")
-            .header("Authorization", &said)
-    }
-
     fn signed(action: &str, document: &Value) -> Request {
-        signed_by(KINESIS.request(action, document), "secret")
+        signed_by(KINESIS.request(action, document), SERVICE, "secret")
     }
 
     #[test]
@@ -329,7 +334,7 @@ mod tests {
         assert!(response.text().expect("text").contains("\"orders/1\""));
         let (_, response) = session.answer(&signed("ListStreams", &json!({})));
         assert_eq!(response.status, 400);
-        let other = signed_by(KINESIS.request("PutRecord", &put), "wrong");
+        let other = signed_by(KINESIS.request("PutRecord", &put), SERVICE, "wrong");
         let (event, response) = session.answer(&other);
         assert_eq!(
             event,

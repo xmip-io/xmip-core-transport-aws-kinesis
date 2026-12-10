@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that arrive as records on a Kinesis data stream. One record is
 //! one Stream, its sequence number kept beside it.
@@ -20,6 +29,7 @@
 //!                 the scheme its address is written with
 //! configured.rs   how a Location is configured through that declaration,
 //!                 and the origin a record is written with
+//! loopback.rs     the transport as its own far end, through that session
 //! ```
 //!
 //! The endpoint, HTTP itself and the judgment of an answer come from the
@@ -47,7 +57,7 @@
 //! technology's name. A send target is a stream name, or empty for this
 //! transport's own.
 //!
-//! The transport is its own far end (ADR-0051): [`Loopback`] stands the
+//! The transport is its own far end (ADR-0051): its `Loopback` stands the
 //! session up at the endpoint's authority and takes the one put.
 //!
 //! **Built with its `declaration` feature alone** the crate is
@@ -60,12 +70,12 @@ mod configured;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 mod reading;
 #[cfg(feature = "default")]
 pub mod session;
 
-#[cfg(feature = "default")]
-use std::net::TcpListener;
 #[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
@@ -78,7 +88,7 @@ pub use client::{Client, MAX_RECORDS, Position, Record};
 #[cfg(feature = "default")]
 use http::endpoint::Connections;
 #[cfg(feature = "default")]
-use net::{Endpoint, ceiling};
+use net::ceiling;
 #[cfg(feature = "default")]
 use reading::Reading;
 #[cfg(feature = "default")]
@@ -86,13 +96,9 @@ pub use session::{Event, Session};
 #[cfg(feature = "default")]
 use transport::admit::Admit;
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::error::Result;
 #[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
-#[cfg(feature = "default")]
-use transport::{ArrivalIdentity, listening::Listening, socket};
-#[cfg(feature = "default")]
-use transport::{Arrived, Configured, Directions, Transport};
+use transport::{Arrived, Directions, Transport};
 
 /// Kinesis as the JSON 1.1 protocol names it: the prefix of every target,
 /// and the exceptions that say come back — a shard's throughput, the
@@ -121,6 +127,8 @@ pub const fn ceiling() -> usize {
 #[cfg(feature = "declaration")]
 pub const SHARD: &str = "shardId-000000000000";
 
+/// A data stream and its shard, as a Location puts records on it and
+/// reads them on.
 #[cfg(feature = "default")]
 pub struct KinesisTransport {
     endpoint: String,
@@ -141,6 +149,24 @@ pub struct KinesisTransport {
     /// What the far end this transport stands admits each request
     /// through; none takes every request.
     admit: Option<Arc<dyn Admit>>,
+}
+
+#[cfg(feature = "default")]
+impl std::fmt::Debug for KinesisTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KinesisTransport")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("stream", &self.stream)
+            .field("shard", &self.shard)
+            .field("access_key", &self.access_key)
+            .field("partition_key", &self.partition_key)
+            .field("reading", &self.reading)
+            .field("timeout", &self.timeout)
+            .field("presenting", &self.presenting)
+            .field("admitting", &self.admit.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -204,11 +230,9 @@ impl KinesisTransport {
     pub fn client(&self) -> Result<Client> {
         let presenting = self.presenting.clone();
         let client = Client::new(&self.endpoint, &self.region, &self.access_key, presenting)?;
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+        Ok(client
+            .sharing(self.connections.clone())
+            .timing_out_after(self.timeout))
     }
 
     /// A far end that holds this transport's stream and admits each request
@@ -217,11 +241,9 @@ impl KinesisTransport {
     /// run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.region, self.admit.clone()).with_stream(&self.stream);
-        match self.timeout {
-            Some(timeout) => session.timing_out_after(timeout),
-            None => session,
-        }
+        Session::new(&self.region, self.admit.clone())
+            .with_stream(&self.stream)
+            .timing_out_after(self.timeout)
     }
 
     /// The sequence number of the last record accepted, where one has been.
@@ -266,15 +288,16 @@ impl Transport for KinesisTransport {
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let most = u16::try_from(most).map_or(MAX_RECORDS, |most| most.min(MAX_RECORDS));
         let client = self.client()?;
-        let mut iterator = self.reading.iterator();
         let position = self.reading.position.at();
         // The iterator the last read handed back, where it is still good;
         // a new one from the position where it is missing or failed —
-        // expired after five minutes unused, or its shard gone.
-        let kept = iterator
-            .take()
+        // expired after five minutes unused, or its shard gone, which is
+        // why a kept iterator's failure is dropped here and not returned.
+        let kept = self
+            .reading
+            .taken()
             .and_then(|iterator| client.get_records(&iterator, most).ok());
-        let (records, next) = if let Some(read) = kept {
+        let (records, mut next) = if let Some(read) = kept {
             read
         } else {
             let from = position
@@ -284,21 +307,26 @@ impl Transport for KinesisTransport {
             client.get_records(&iterator, most)?
         };
         if records.is_empty() {
-            *iterator = next;
+            self.reading.keep(next);
             return Ok(Vec::new());
         }
         // The iterator is kept by the last record's acceptance, not here.
-        drop(iterator);
         let mut after = position;
-        let last = records.len() - 1;
         let mut arrived = Vec::with_capacity(records.len());
-        for (at, record) in records.into_iter().enumerate() {
+        let mut records = records.into_iter().peekable();
+        while let Some(record) = records.next() {
             let sequence_number = record.sequence_number;
             let origin = configured::origin(&self.stream, &self.shard, &sequence_number);
-            let kept = if at == last { next.clone() } else { None };
+            let kept = if records.peek().is_none() {
+                next.take()
+            } else {
+                None
+            };
+            // The position before this record moves into its
+            // acknowledgement; this one's becomes the next record's.
             let acknowledgement =
                 self.reading
-                    .acknowledgement(after.clone(), sequence_number.clone(), kept);
+                    .acknowledgement(after, sequence_number.clone(), kept);
             after = Some(sequence_number);
             arrived.push(Arrived::whole(origin, record.data, acknowledgement).detected());
         }
@@ -320,71 +348,14 @@ impl Transport for KinesisTransport {
     }
 }
 
-#[cfg(feature = "default")]
-impl KinesisTransport {
-    /// Both ends on this machine: the session stands in for Kinesis on an
-    /// ephemeral local port, one stream and one access key ID the near end
-    /// signs as, the loopback timeout on both sides. The far end takes
-    /// every request until it is handed what admits one
-    /// ([`KinesisTransport::admitting`]).
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("http://127.0.0.1:0", "eu-north-1", "orders")
-            .with_access_key("AKID")
-            .keyed_by("loopback")
-            .timing_out_after(LOOPBACK_TIMEOUT)
-    }
-
-    /// A fresh near end aimed at the session at `address`, signing as this
-    /// transport does, with its stream and partition key.
-    fn aimed_at(&self, address: &str) -> Self {
-        let mut near = Self::new(format!("http://{address}"), &self.region, &self.stream)
-            .with_access_key(&self.access_key)
-            .keyed_by(&self.partition_key);
-        near.presenting.clone_from(&self.presenting);
-        match self.timeout {
-            Some(timeout) => near.timing_out_after(timeout),
-            None => near,
-        }
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for KinesisTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "the broker delivers it and names no sender; the peer is the broker",
-        )
-    }
-
-    fn ceiling(&self) -> Option<usize> {
-        Some(ceiling())
-    }
-
-    /// The session, bound at the endpoint's authority — `127.0.0.1:0` for
-    /// the loopback — holding this transport's stream.
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        let mut session = self.session();
-        Ok(Box::new(Listening::new(
-            move |listener: &TcpListener| match session.serve_one(listener)? {
-                Event::Put(arrived) => Ok(arrived),
-                other => Err(protocol_error(format!("{other:?} where a put was due"))),
-            },
-            socket::bind_tcp(&Endpoint::parse(&self.endpoint)?.address())?,
-        )))
-    }
-
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        self.aimed_at(address).send("", payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::fixture;
     use std::assert_matches;
-    use std::thread::JoinHandle;
+    use transport::loopback::Loopback;
     use transport::secured::Kept;
+    use transport::socket;
     use transport::{Configured, Taken};
     use xcore::settings::Applies;
 
@@ -394,7 +365,7 @@ mod tests {
     fn node(endpoint: &str, secret: &str) -> KinesisTransport {
         let kept = Arc::new(Kept::default());
         kept.set("partner-x.kinesis", xcore::SecretKind::Password, secret);
-        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", secret);
+        let gate = fixture::admitting(aws::signing::OWN[0], "AKID", secret);
         KinesisTransport::new(endpoint, "eu-north-1", "orders")
             .with_access_key("AKID")
             .admitting(gate)
@@ -455,26 +426,13 @@ mod tests {
         assert!(refused.message.contains("\"stream\""), "{refused}");
     }
 
-    fn serve(
-        mut session: Session,
-        listener: TcpListener,
-        requests: usize,
-    ) -> JoinHandle<(Session, Vec<Event>)> {
-        std::thread::spawn(move || {
-            let events = (0..requests)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        })
-    }
-
     #[test]
     fn what_is_put_to_a_session_is_read_back_in_order_and_the_place_moves_on() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let near = node(&format!("http://{address}"), "secret");
         // Two puts, a receive, an empty receive, a put, a receive: an
         // iterator for the first receive, and a read for each.
-        let far_end = serve(near.session(), listener, 7);
+        let far_end = fixture::serving(near.session(), listener, 7, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own stream");
         near.send("orders", &[0, 0xff, b'\r', b'\n'])
             .expect("a stream");
@@ -518,9 +476,9 @@ mod tests {
         let near = node(&format!("http://{address}"), "secret");
         // A put, then a receive whose kept iterator is refused, as an
         // expired one is: the refusal, a new iterator and its read.
-        let far_end = serve(near.session(), listener, 4);
+        let far_end = fixture::serving(near.session(), listener, 4, Session::serve_one);
         near.send("", b"after").expect("put");
-        *near.reading.iterator() = Some("orders/expired".to_string());
+        near.reading.keep(Some("orders/expired".to_string()));
         let arrived = taken(near.receive().expect("received"));
         assert_eq!(arrived.len(), 1);
         assert_eq!(arrived[0].bytes, b"after");
@@ -545,7 +503,7 @@ mod tests {
         let near = node(&format!("http://{address}"), "secret");
         // Three puts; a read refusing the second; the kept iterator reads
         // nothing.
-        let far_end = serve(near.session(), listener, 6);
+        let far_end = fixture::serving(near.session(), listener, 6, Session::serve_one);
         for payload in [&b"C1"[..], b"C2", b"C3"] {
             near.send("", payload).expect("put");
         }
@@ -570,7 +528,7 @@ mod tests {
         let near = node(&format!("http://{address}"), "secret");
         // Three puts; a read failing the second; a new iterator after the
         // first and its read; then the kept iterator reads nothing.
-        let far_end = serve(near.session(), listener, 8);
+        let far_end = fixture::serving(near.session(), listener, 8, Session::serve_one);
         for payload in [&b"C1"[..], b"C2", b"C3"] {
             near.send("", payload).expect("put");
         }
@@ -600,7 +558,8 @@ mod tests {
     #[test]
     fn a_wrong_secret_is_refused_with_kinesiss_own_status_and_exception() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x", "secret").session(), listener, 1);
+        let session = node("http://x", "secret").session();
+        let far_end = fixture::serving(session, listener, 1, Session::serve_one);
         let failure = node(&format!("http://{address}"), "wrong")
             .send("", b"x")
             .expect_err("refused");
@@ -641,17 +600,12 @@ mod tests {
         assert!(failure.message.contains("1048576"), "{failure}");
     }
 
-    /// The payloads a record must carry whole, and one at the brim.
+    /// The payloads a record must carry whole: the capability's edge
+    /// payloads (`transport::payload`), and one at the brim.
     fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("the brim", vec![b'k'; ceiling()]),
-        ]
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("the brim", vec![b'k'; ceiling()]));
+        edges
     }
 
     #[test]
@@ -667,7 +621,7 @@ mod tests {
             arrived.origin_uri
         );
         assert_eq!(kinesis.name(), "aws-kinesis");
-        assert!(kinesis.refuses(&[0, 0xff]).is_none(), "bytes are bytes");
+        assert_eq!(kinesis.refuses(&[0, 0xff]), None, "bytes are bytes");
     }
 
     #[test]
@@ -711,9 +665,11 @@ mod tests {
         );
 
         kept.set("partner-x.kinesis", xcore::SecretKind::Password, &drawn);
-        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
-        let far = Session::new("eu-north-1", Some(gate)).with_stream("orders");
-        let far_end = serve(far.timing_out_after(Duration::from_secs(2)), listener, 1);
+        let gate = fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
+        let far = Session::new("eu-north-1", Some(gate))
+            .with_stream("orders")
+            .timing_out_after(Some(Duration::from_secs(2)));
+        let far_end = fixture::serving(far, listener, 1, Session::serve_one);
         near.send("", b"UNA").expect("signed with the secret");
         let (_, events) = far_end.join().expect("thread");
         assert_matches!(&events[0], Event::Put(taken) if taken.bytes == b"UNA");

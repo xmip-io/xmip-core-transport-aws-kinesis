@@ -32,9 +32,7 @@ impl Configured for KinesisTransport {
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         // The secret access key comes through the Location's secret.
         let mut transport = Self::new(address, settings.text("region"), settings.text("stream"));
-        if let Some(access_key) = settings.optional_text(aws::access_key::ACCESS_KEY_ID.name) {
-            transport.access_key = access_key.to_string();
-        }
+        transport.access_key = aws::access_key::configured(settings);
         if let Some(shard) = settings.optional_text("shard") {
             transport = transport.on_shard(shard);
         }
