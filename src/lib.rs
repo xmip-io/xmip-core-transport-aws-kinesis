@@ -269,6 +269,28 @@ impl Transport for KinesisTransport {
         Directions::BOTH
     }
 
+    fn checkpoint_scope(&self) -> Option<Vec<String>> {
+        Some(vec![
+            "kinesis".into(),
+            self.endpoint.clone(),
+            self.region.clone(),
+            self.stream.clone(),
+            self.shard.clone(),
+        ])
+    }
+    fn restore_position(&self, position: &str) -> Result<()> {
+        if position.is_empty()
+            || position.len() > 129
+            || !position.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(transport::TransportError::permanent(
+                "invalid Kinesis position",
+            ));
+        }
+        self.reading.keep(None);
+        self.reading.position.set(Some(position.to_string()));
+        Ok(())
+    }
     fn arrivals(&self) -> transport::Arrivals {
         transport::Arrivals::Ordered("a cursor moves only contiguously")
     }
@@ -329,6 +351,7 @@ impl Transport for KinesisTransport {
                     .acknowledgement(after, sequence_number.clone(), kept);
             arrived.push(
                 Arrived::whole(origin, record.data, acknowledgement)
+                    .with_position(sequence_number.clone())
                     .with_record(&[
                         "kinesis",
                         &self.endpoint,
@@ -384,6 +407,16 @@ mod tests {
             .timing_out_after(Duration::from_secs(2))
             .presenting(kept.presenting_in("partner-x.kinesis", aws::signing::OWN))
             .expect("presents its secret")
+    }
+
+    #[test]
+    fn a_replacement_reader_restores_the_published_position() {
+        let reader = node("http://broker", "secret");
+        let position = "12345678901234567890123456789012345678901234567890";
+        assert!(reader.checkpoint_scope().is_some());
+        reader.restore_position(position).expect("restore");
+        assert!(reader.restore_position("invalid").is_err());
+        assert_eq!(reader.position().as_deref(), Some(position));
     }
 
     #[test]

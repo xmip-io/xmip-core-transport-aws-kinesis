@@ -15,7 +15,7 @@ A Receive Location polls: it reads on with the `NextShardIterator` the last read
 A shard is read, never consumed, so what an acknowledgement moves is the transport's own place: the sequence number of the last record the runtime accepted after its whole receive cycle (runtime-model section 5; `reading::Reading`). Each record is handed on whole.
 
 - **Accepted** moves the place to that record, only where it stands at the record before it (`transport::contiguous::Contiguous`); the last record's acceptance keeps the read's `NextShardIterator`.
-- **Refused** moves the place the same way: a shard has no place to reject a record into, and a refused record is not read again (the runtime audited the refusal).
+- **Refused** moves the place the same way: a shard has no place to reject a record into, and the current reader skips a refused record (the runtime audited the refusal).
 - **Failed** moves nothing and drops the iterator, so the next receive asks `GetShardIterator` for the records after the place and reads the failed record and every one after it again: at least once, never a skip.
 
 Acceptance and refusal cost no request; a failed cycle costs one `GetShardIterator` on the next receive.
@@ -44,3 +44,12 @@ Acceptance and refusal cost no request; a failed cycle costs one `GetShardIterat
 
 The included workflow is manual-only and calls the versioned shared workflow at
 `xmip-io/.github@v1`.
+
+## Recovery
+
+Xmip reads one record at a time for this ordered source. The Ledger commits
+the next read position with the Message and its source receipt. A replacement
+node restores that position for the same cluster, Receive Port, Location and
+broker coordinates. Failed publications leave it unchanged. A refusal advances
+only the live reader and can recur after restart until a later publication.
+Standalone transport calls keep their own in-memory cursor.
