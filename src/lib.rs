@@ -327,8 +327,19 @@ impl Transport for KinesisTransport {
             let acknowledgement =
                 self.reading
                     .acknowledgement(after, sequence_number.clone(), kept);
+            arrived.push(
+                Arrived::whole(origin, record.data, acknowledgement)
+                    .with_record(&[
+                        "kinesis",
+                        &self.endpoint,
+                        &self.region,
+                        &self.stream,
+                        &self.shard,
+                        &sequence_number,
+                    ])
+                    .detected(),
+            );
             after = Some(sequence_number);
-            arrived.push(Arrived::whole(origin, record.data, acknowledgement).detected());
         }
         Ok(arrived)
     }
@@ -534,6 +545,9 @@ mod tests {
         }
         let mut arrived = near.receive().expect("received").into_iter();
         assert!(arrived.as_slice().iter().all(Arrived::defers));
+        let source = arrived.as_slice()[1]
+            .source_record()
+            .expect("stable source");
         let first = arrived.next().expect("C1").taken().expect("accepted");
         arrived.next().expect("C2").failed().expect("failed");
         let third = arrived.next().expect("C3").taken().expect("accepted");
@@ -543,7 +557,9 @@ mod tests {
         );
         let place = first.origin_uri.rsplit('/').next().map(str::to_string);
         assert_eq!(near.position(), place, "held at C1");
-        let again = taken(near.receive().expect("received again"));
+        let again = near.receive().expect("received again");
+        assert_eq!(again[0].source_record(), Some(source));
+        let again = taken(again);
         let bytes: Vec<&[u8]> = again.iter().map(|t| t.bytes.as_slice()).collect();
         assert_eq!(bytes, [&b"C2"[..], b"C3"], "C2 and what followed it");
         assert!(near.receive().expect("received").is_empty(), "all accepted");
