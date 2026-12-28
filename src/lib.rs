@@ -373,6 +373,10 @@ impl Transport for KinesisTransport {
         )
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("a GetRecords answers each record whole inside its JSON")
+    }
+
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         ceiling::within(outgoing.len(), ceiling(), "one Kinesis record carries")?;
         let bytes: &[u8] = &outgoing.gather()?;
