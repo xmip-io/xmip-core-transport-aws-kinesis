@@ -36,7 +36,7 @@
 //! http technology; what Signature Version 4 asks of a request and the
 //! JSON 1.1 protocol from the AWS crate, where [`KINESIS`] names this
 //! service to it (ADR-0044). Each request is signed by the presenter of the
-//! identity the Location is handed — xmip-core-authenticate-aws-sigv4's,
+//! identity the Location is handed — xmip-core-identity-aws-sigv4's,
 //! handed in by the build — and a far end admits through the admission it
 //! is handed (`http::signed`; ADR-0068, amendment 2026-12-04): nothing here
 //! computes a signature. Until 2026-09-14 the signer came from the aws-sqs

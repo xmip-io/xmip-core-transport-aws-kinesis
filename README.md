@@ -23,7 +23,7 @@ Acceptance and refusal cost no request; a failed cycle costs one `GetShardIterat
 ## Security
 
 - **The wire.** Reads and puts alike go over Xmip's TLS (Transport Layer Security), [xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls), wherever the endpoint is `https://`: the http technology's TLS, which its `tls` feature turns on. A stand-in's `http://` endpoint is in the clear.
-- **What it presents.** Every read and put carries a Signature Version 4 signature in `Authorization` (`Configured::FRAMES`, `aws::signing::FRAMES`), under the `kinesis` scope (`client::SERVICE`) and the Location's `region`, made by [xmip-core-authenticate-aws-sigv4](https://github.com/xmip-io/xmip-core-authenticate-aws-sigv4). Whose secret signs, and when, is [the AWS crate's](https://github.com/xmip-io/xmip-core-transport-aws#signing) to say.
+- **What it presents.** Every read and put carries a Signature Version 4 signature in `Authorization` (`Configured::FRAMES`, `aws::signing::FRAMES`), under the `kinesis` scope (`client::SERVICE`) and the Location's `region`, made by [xmip-core-identity-aws-sigv4](https://github.com/xmip-io/xmip-core-identity-aws-sigv4). Whose secret signs, and when, is [the AWS crate's](https://github.com/xmip-io/xmip-core-transport-aws#signing) to say.
 - **The far end** (`Session`, `KinesisTransport::admitting`) answers a request its admission refuses `403 InvalidSignatureException`.
 - **Not spoken yet.** Nothing the service's protocol defines (open problem 278).
 
