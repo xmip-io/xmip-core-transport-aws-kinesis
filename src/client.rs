@@ -89,21 +89,11 @@ impl Client {
         })
     }
 
-    /// Give up on an endpoint that stops answering after `timeout`; wait
-    /// as long as the connection does where it is `None`.
+    /// As its transport keeps it ([`aws::client::Client::kept`]).
     #[must_use]
-    pub fn timing_out_after(self, timeout: Option<Duration>) -> Self {
+    pub fn kept(self, connections: &Connections, timeout: Option<Duration>) -> Self {
         Self {
-            aws: self.aws.timing_out_after(timeout),
-        }
-    }
-
-    /// Keep connections among `connections`, which the transport holds
-    /// across every client it makes.
-    #[must_use]
-    pub fn sharing(self, connections: Connections) -> Self {
-        Self {
-            aws: self.aws.sharing(connections),
+            aws: self.aws.kept(connections, timeout),
         }
     }
 
@@ -225,7 +215,7 @@ mod tests {
         let endpoint = format!("http://{address}");
         let client = Client::new(&endpoint, "eu-north-1", "AKID", Some(presenting))
             .expect("endpoint")
-            .timing_out_after(Some(Duration::from_secs(2)));
+            .kept(&Connections::new(), Some(Duration::from_secs(2)));
         let (shard, first) = client
             .put_record("orders", "k1", b"UNA:+.? '")
             .expect("put");
